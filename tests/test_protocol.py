@@ -17,6 +17,9 @@ from protocol import (  # noqa: E402
     build_modbus_read,
     decode_block,
     expected_reply_length,
+    LEGACY_STATE_SLUGS,
+    find_channels,
+    join_codes,
     modbus_crc,
     parse_notification,
     reply_ready,
@@ -120,8 +123,8 @@ class ProtocolTests(unittest.TestCase):
         self.assertNotIn("mppt_phases", decode_block(8, regs))
 
     def test_inverter_state_names(self):
-        self.assertEqual(decode_block(4, (2, 0, 0, 0, 0, 0))["inverter_state"], "Normal")
-        self.assertEqual(decode_block(4, (99, 0, 0, 0, 0, 0))["inverter_state"], "Unknown")
+        self.assertEqual(decode_block(4, (2, 0, 0, 0, 0, 0))["inverter_state"], "normal")
+        self.assertEqual(decode_block(4, (99, 0, 0, 0, 0, 0))["inverter_state"], "unknown")
         for state in range(6):
             value = decode_block(4, (state, 0, 0, 0, 0, 0))["inverter_state"]
             self.assertIn(value, INVERTER_STATE_OPTIONS)
@@ -135,3 +138,111 @@ class ProtocolTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _Char:
+    def __init__(self, uuid, props):
+        self.uuid, self.properties = uuid, props
+
+
+class _Service:
+    def __init__(self, chars):
+        self._c = {c.uuid: c for c in chars}
+
+    def get_characteristic(self, uuid):
+        return self._c.get(uuid)
+
+
+CANDIDATES = (("fec7", "fed6"), ("fed4", "fed4"))
+
+
+class ChannelTests(unittest.TestCase):
+    def test_prefers_app_channel_and_keeps_fallback(self):
+        svc = _Service([
+            _Char("fec7", ["write"]), _Char("fed6", ["indicate"]),
+            _Char("fed4", ["notify", "write-without-response"]),
+        ])
+        found = find_channels(svc, CANDIDATES)
+        self.assertEqual([(w.uuid, n.uuid) for w, n in found],
+                         [("fec7", "fed6"), ("fed4", "fed4")])
+
+    def test_fed4_only(self):
+        svc = _Service([_Char("fed4", ["notify", "write-without-response"])])
+        self.assertEqual(len(find_channels(svc, CANDIDATES)), 1)
+
+    def test_rejects_unusable_channels(self):
+        svc = _Service([_Char("fec7", ["read"]), _Char("fed6", ["indicate"]),
+                        _Char("fed4", ["write"])])
+        self.assertEqual(find_channels(svc, CANDIDATES), [])
+
+
+class PhaseCodeTests(unittest.TestCase):
+    def _regs(self, r12):
+        regs = [0] * 13
+        regs[6] = r12
+        return tuple(regs)
+
+    def test_phase_code_uses_low_byte_only(self):
+        self.assertEqual(decode_block(8, self._regs(0x0201))["phase_code"], 1)
+        self.assertEqual(decode_block(8, self._regs(0x0103))["phase_code"], 3)
+        self.assertNotIn("mppt_phases", decode_block(8, self._regs(0x0201)))
+
+
+class StateAndFormatTests(unittest.TestCase):
+    def test_state_options_are_slugs(self):
+        for option in INVERTER_STATE_OPTIONS:
+            self.assertRegex(option, r"^[a-z_]+$")
+
+    def test_legacy_state_text_maps_to_valid_options(self):
+        for old, new in LEGACY_STATE_SLUGS.items():
+            self.assertIn(new, INVERTER_STATE_OPTIONS, old)
+        self.assertEqual(set(LEGACY_STATE_SLUGS.values()), set(INVERTER_STATE_OPTIONS))
+
+    def test_idle_states_are_valid_options(self):
+        sys.path.insert(0, str(Path(__file__).parents[1] / "custom_components" / "deye_ble"))
+        import const  # noqa: PLC0415
+
+        for state in const.IDLE_STATES:
+            self.assertIn(state, INVERTER_STATE_OPTIONS)
+
+    def test_safety_type_is_four_hex_characters(self):
+        regs = [0] * 13
+        regs[3] = 0x00AB
+        self.assertEqual(decode_block(8, tuple(regs))["safety_type"], "00AB")
+        regs[3] = 7
+        self.assertEqual(decode_block(8, tuple(regs))["safety_type"], "0007")
+
+    def test_join_codes(self):
+        self.assertEqual(join_codes([]), "OK")
+        self.assertEqual(join_codes(["F01", "F32"]), "F01, F32")
+
+    def test_join_codes_is_capped_at_255(self):
+        codes = [f"F{n:02d}" for n in range(1, 65)]
+        text = join_codes(codes)
+        self.assertLessEqual(len(text), 255)
+        self.assertRegex(text, r"\(\+\d+ more\)$")
+        shown = text.split(" (+")[0].split(", ")
+        hidden = int(text.rsplit("(+", 1)[1].split()[0])
+        self.assertEqual(len(shown) + hidden, 64)
+        self.assertEqual(shown, codes[: len(shown)])
+
+    def test_decode_keeps_full_fault_list_when_state_is_capped(self):
+        regs = (0, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF)
+        values = decode_block(5, regs)
+        self.assertEqual(len(values["fault_code_list"]), 64)
+        self.assertLessEqual(len(values["fault_codes"]), 255)
+        self.assertEqual(values["warning_code_list"], ())
+        self.assertEqual(values["warning_codes"], "OK")
+
+
+class FaultProvenanceTests(unittest.TestCase):
+    def test_all_64_faults_have_a_description(self):
+        self.assertEqual(set(FAULTS), {f"F{n:02d}" for n in range(1, 65)})
+        for code, (description, _advice) in FAULTS.items():
+            self.assertTrue(description, code)
+
+    def test_bit_order_lowest_bit_is_lowest_code(self):
+        values = decode_block(5, (0, 0, 0x0001, 0x0000, 0x0000, 0x8000))
+        self.assertEqual(values["fault_code_list"], ("F01", "F64"))
+        values = decode_block(5, (0, 0, 0x0000, 0x0001, 0x0001, 0x0000))
+        self.assertEqual(values["fault_code_list"], ("F17", "F33"))

@@ -15,7 +15,7 @@ from bleak_retry_connector import establish_connection
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
@@ -24,7 +24,10 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .const import (
-    CHARACTERISTIC_UUID,
+    BLOCK_BACKOFF_AFTER,
+    BLOCK_BACKOFF_BASE,
+    BLOCK_BACKOFF_MAX,
+    CHANNEL_CANDIDATES,
     CLOUD_BREAK_SECONDS,
     CONF_CLOUD_BREAK,
     CONF_CONNECTION_MODE,
@@ -36,6 +39,7 @@ from .const import (
     DOMAIN,
     IDLE_POLL_INTERVAL,
     IDLE_STATES,
+    MIN_POLL_INTERVAL,
     MODE_ALWAYS_CONNECTED,
     MODE_ON_DEMAND,
     OFFLINE_AFTER_FAILED_CYCLES,
@@ -44,23 +48,39 @@ from .const import (
     RESPONSE_TIMEOUT,
     SERVICE_UUID,
     SLOW_BLOCK_INTERVAL,
+    STALE_REPLY_SETTLE,
     STORAGE_VERSION,
     ZERO_WHEN_OFFLINE,
 )
 from .models import DEFAULT_MODEL_PROFILE
 from .protocol import (
+    LEGACY_STATE_SLUGS,
     METER_KEYS,
     DeyeProtocolError,
     DeyeRejectedError,
     build_at_command,
     decode_block,
+    find_channels,
     parse_notification,
     reply_ready,
 )
+from .util import backoff_delay
 
 _LOGGER = logging.getLogger(__name__)
 
+# Always Connected: how often to check the link, and the longest retry gap.
+LINK_WATCHDOG_INTERVAL = 30
+LINK_WATCHDOG_MAX_BACKOFF = 600
+
+# Startup: extra polls (seconds apart) if the very first connect fails.
+INITIAL_RETRIES = 3
+INITIAL_RETRY_DELAY = 10
+
 type DeyeConfigEntry = ConfigEntry[DeyeBleCoordinator]
+
+
+class DeyeTimeoutError(UpdateFailed):
+    """The stick did not answer a request in time (as opposed to rejecting it)."""
 
 
 class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -87,13 +107,29 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.connection_mode: str = entry.options.get(
             CONF_CONNECTION_MODE, MODE_ON_DEMAND
         )
-        self.poll_interval = int(
-            entry.options.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL)
+        self.poll_interval = max(
+            MIN_POLL_INTERVAL,
+            int(entry.options.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL)),
         )
         self.cloud_break = int(entry.options.get(CONF_CLOUD_BREAK, DEFAULT_CLOUD_BREAK))
 
+        # Last RSSI seen in an advertisement. A connected peripheral stops
+        # advertising, so this is kept for always_connected mode.
+        self._last_rssi: int | None = None
+        self._last_rssi_time: datetime | None = None
+
         self.client: BleakClient | None = None
-        self.characteristic: Any | None = None
+        self.write_char: Any | None = None
+        self.notify_char: Any | None = None
+        # Write-characteristic UUID of the channel in use. It is locked (and
+        # saved) once a read succeeds; until then a cycle without any answer
+        # switches to the next available channel.
+        self._channel_uuid: str | None = None
+        self._channel_locked = False
+        self._available_channels: list[str] = []
+        self._phase_warned = False
+        self._block_failures: dict[int, int] = {}
+        self._block_retry_at: dict[int, float] = {}
         self._notification_queue: asyncio.Queue[bytes] = asyncio.Queue()
         self._lock = asyncio.Lock()
         self._store: Store[dict[str, Any]] = Store(
@@ -116,6 +152,8 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_block_status: dict[str, str] = {}
         self._last_error: str | None = None
         self._connection_attempts = 0
+        self._link_failures = 0
+        self._link_retry_at = 0.0
         self._registered_serial: str | None = None
 
         super().__init__(
@@ -154,15 +192,23 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._polling_enabled = (
             bool(stored.get("polling_enabled", True)) and self._connection_enabled
         )
+        saved_channel = stored.get("channel")
+        if saved_channel in {write for write, _ in CHANNEL_CANDIDATES}:
+            self._channel_uuid = saved_channel
+            self._channel_locked = True
         restored = stored.get("data")
         if isinstance(restored, dict):
             self._persisted = {k: v for k, v in restored.items() if k in PERSISTED_KEYS}
+            state = self._persisted.get("inverter_state")
+            if state in LEGACY_STATE_SLUGS:
+                self._persisted["inverter_state"] = LEGACY_STATE_SLUGS[state]
             self.data = dict(self._persisted)
 
     def _state_to_save(self) -> dict[str, Any]:
         return {
             "connection_enabled": self._connection_enabled,
             "polling_enabled": self._polling_enabled,
+            "channel": self._channel_uuid if self._channel_locked else None,
             "data": self._persisted,
         }
 
@@ -179,6 +225,22 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_initial_refresh(self) -> None:
         """First poll, run in the background so setup never blocks on BLE."""
         await self.async_refresh()
+        # Right after a reload (for example a connection-mode change) the stick
+        # may still be releasing the old link, so the first connect can fail.
+        # That first failed cycle would mark the inverter offline and slow
+        # polling to IDLE_POLL_INTERVAL, so retry a few times before settling.
+        for _ in range(INITIAL_RETRIES):
+            if (
+                self._last_success is not None
+                or self._closing
+                or not self._connection_enabled
+                or not self._polling_enabled
+            ):
+                break
+            await asyncio.sleep(INITIAL_RETRY_DELAY)
+            if self._closing:
+                return
+            await self.async_refresh()
         if self._should_idle_connect():
             await self._async_connect_idle()
 
@@ -243,6 +305,66 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.warning(
                     "Could not open Deye BLE connection: %s", self._clean(err)
                 )
+
+    def async_setup_link_watchdog(self) -> None:
+        """Always Connected: reopen the link whenever it is down.
+
+        Without this the link is only opened by a poll, so a failed first
+        connect (for example right after switching mode, while the stick is
+        still releasing the old link) or a dropped link stays down until the
+        next successful poll, a restart or Poll Now.
+        """
+        if self.connection_mode != MODE_ALWAYS_CONNECTED:
+            return
+        self.entry.async_on_unload(
+            async_track_time_interval(
+                self.hass,
+                self._async_link_watchdog,
+                timedelta(seconds=LINK_WATCHDOG_INTERVAL),
+            )
+        )
+
+    async def _async_link_watchdog(self, _now: datetime | None = None) -> None:
+        if (
+            self._closing
+            or not self._connection_enabled
+            or self.connection_mode != MODE_ALWAYS_CONNECTED
+            or self.connected
+            or self._lock.locked()  # a poll or connect is already running
+            or self._release_remaining() > 0  # cloud upload break
+        ):
+            return
+        now = time.monotonic()
+        if now < self._link_retry_at:
+            return
+        async with self._lock:
+            if (
+                self._closing
+                or not self._connection_enabled
+                or self.connected
+                or self._release_remaining() > 0
+            ):
+                return
+            try:
+                await self._async_connect()
+            except (UpdateFailed, HomeAssistantError, BleakError, OSError) as err:
+                self._link_failures += 1
+                delay = min(
+                    LINK_WATCHDOG_INTERVAL * 2**self._link_failures,
+                    LINK_WATCHDOG_MAX_BACKOFF,
+                )
+                self._link_retry_at = time.monotonic() + delay
+                _LOGGER.debug(
+                    "Deye BLE reconnect failed (%s); retrying in %s s",
+                    self._clean(err),
+                    delay,
+                )
+                return
+        self._link_failures = 0
+        self._link_retry_at = 0.0
+        _LOGGER.debug("Deye BLE link restored")
+        if self._polling_enabled and (self._offline or self._last_success is None):
+            await self.async_request_refresh()
 
     async def async_shutdown(self) -> None:
         """Stop timers and release the BLE connection when the entry unloads."""
@@ -341,6 +463,19 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if ble_device is None:
             raise UpdateFailed("Bluetooth device is not currently reachable")
 
+        # Cache RSSI from the last advertisement before the link goes up.
+        self._get_rssi()
+
+        def _latest_device() -> Any:
+            # Lets a retry switch to another adapter or Bluetooth proxy that now
+            # has the better signal.
+            return (
+                bluetooth.async_ble_device_from_address(
+                    self.hass, self.address, connectable=True
+                )
+                or ble_device
+            )
+
         try:
             self.client = await establish_connection(
                 BleakClient,
@@ -349,27 +484,29 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 disconnected_callback=self._disconnected_callback,
                 max_attempts=3,
                 timeout=20,
+                ble_device_callback=_latest_device,
             )
             service = self.client.services.get_service(SERVICE_UUID)
             if service is None:
                 raise HomeAssistantError(
                     f"Deye GATT service {SERVICE_UUID} was not found"
                 )
-            self.characteristic = service.get_characteristic(CHARACTERISTIC_UUID)
-            if self.characteristic is None:
+            channels = find_channels(service, CHANNEL_CANDIDATES)
+            if not channels:
                 raise HomeAssistantError(
-                    f"Deye GATT characteristic {CHARACTERISTIC_UUID} was not found"
+                    "No usable Deye write/notify characteristic pair was found"
                 )
-
-            properties = set(self.characteristic.properties)
-            if "notify" not in properties:
-                raise HomeAssistantError("Deye characteristic does not support notify")
-            if not ({"write", "write-without-response"} & properties):
-                raise HomeAssistantError("Deye characteristic is not writable")
+            self._available_channels = [w.uuid.lower() for w, _ in channels]
+            # Use the remembered channel if present, else the first (app) one.
+            self.write_char, self.notify_char = next(
+                (pair for pair in channels if pair[0].uuid.lower() == self._channel_uuid),
+                channels[0],
+            )
+            self._channel_uuid = self.write_char.uuid.lower()
 
             self._notification_queue = asyncio.Queue()
             await self.client.start_notify(
-                self.characteristic, self._notification_handler
+                self.notify_char, self._notification_handler
             )
             if self._closing:
                 raise UpdateFailed("Integration is shutting down")
@@ -384,8 +521,10 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _async_disconnect(self) -> None:
         """Stop notifications and disconnect safely."""
         client = self.client
+        notify_char = self.notify_char
         self.client = None
-        self.characteristic = None
+        self.write_char = None
+        self.notify_char = None
         self._connected = False
         self.async_update_listeners()
 
@@ -394,12 +533,36 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             if client.is_connected:
                 try:
-                    await client.stop_notify(CHARACTERISTIC_UUID)
+                    if notify_char is not None:
+                        await client.stop_notify(notify_char)
                 except Exception:  # noqa: BLE001
                     _LOGGER.debug("Unable to stop Deye notifications", exc_info=True)
                 await client.disconnect()
         except Exception:  # noqa: BLE001
             _LOGGER.debug("Error disconnecting from Deye BLE", exc_info=True)
+
+    def _drain_queue(self) -> None:
+        while not self._notification_queue.empty():
+            self._notification_queue.get_nowait()
+
+    async def _async_settle(self) -> None:
+        """Let a late reply to a timed-out request arrive, then discard it.
+
+        Replies carry no register address and several blocks share a register
+        count, so a late reply must never be mistaken for the next answer.
+        """
+        await asyncio.sleep(STALE_REPLY_SETTLE)
+        self._drain_queue()
+
+    async def _async_rotate_channel(self) -> None:
+        """Switch to the next channel after a cycle without any answer."""
+        if self._channel_locked or len(self._available_channels) < 2:
+            return
+        channels = self._available_channels
+        index = channels.index(self._channel_uuid) if self._channel_uuid in channels else -1
+        self._channel_uuid = channels[(index + 1) % len(channels)]
+        _LOGGER.debug("No reply on the current channel; trying %s next", self._channel_uuid)
+        await self._async_disconnect()  # reconnect so the new channel is used
 
     async def _async_read_block(
         self, block: int, start: int, count: int
@@ -408,13 +571,12 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if (
             not self.client
             or not self.client.is_connected
-            or self.characteristic is None
+            or self.write_char is None
         ):
             raise UpdateFailed("Deye BLE is not connected")
 
         # Discard notifications left over from a previous request.
-        while not self._notification_queue.empty():
-            self._notification_queue.get_nowait()
+        self._drain_queue()
 
         command = build_at_command(start, count)
         _LOGGER.debug(
@@ -422,10 +584,10 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             block,
             command.decode("ascii", errors="replace").strip(),
         )
-        properties = set(self.characteristic.properties)
-        # FED4 is write-without-response; only use acknowledged writes if offered.
+        properties = set(self.write_char.properties)
+        # Only use acknowledged writes if the characteristic offers them.
         await self.client.write_gatt_char(
-            self.characteristic, command, response="write" in properties
+            self.write_char, command, response="write" in properties
         )
 
         deadline = time.monotonic() + RESPONSE_TIMEOUT
@@ -434,7 +596,8 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise UpdateFailed(
+                await self._async_settle()
+                raise DeyeTimeoutError(
                     f"Timed out waiting for Deye response to block {block}"
                 ) from last_error
             try:
@@ -442,7 +605,8 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self._notification_queue.get(), timeout=remaining
                 )
             except TimeoutError as err:
-                raise UpdateFailed(
+                await self._async_settle()
+                raise DeyeTimeoutError(
                     f"Timed out waiting for Deye response to block {block}"
                 ) from err
 
@@ -468,10 +632,20 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         Meter blocks are skipped while the meter-detect register reports no
         meter (code 0); if detection has not succeeded yet they are read anyway.
+        The temperature block waits for 0x0012 and is skipped unless its low
+        byte matches this profile (single phase).
+        A block that keeps failing while others succeed is backed off (see
+        BLOCK_BACKOFF_*); Poll Now ignores that.
         Slow blocks run on the first poll and then every SLOW_BLOCK_INTERVAL.
         """
-        if block in self.model_profile.meter_blocks and data.get("meter_code") == 0:
+        profile = self.model_profile
+        if block in profile.meter_blocks and data.get("meter_code") == 0:
             return False
+        if block == profile.temperature_block:
+            # 0x0012 low byte (read in block 8) selects the temperature register.
+            return data.get("phase_code") == profile.temperature_phase_code
+        if not self._manual_refresh and now < self._block_retry_at.get(block, 0.0):
+            return False  # backing off after repeated failures
         if self._manual_refresh or block not in self.model_profile.slow_blocks:
             return True
         last = self._block_last_ok.get(block)
@@ -503,17 +677,25 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if not self._connection_enabled or self._closing:
                         break
                     if not self._block_due(block, time.monotonic(), data):
-                        self._last_block_status[str(block)] = (
-                            "skipped (no meter)"
-                            if block in self.model_profile.meter_blocks
-                            else "cached"
-                        )
+                        if block in self.model_profile.meter_blocks:
+                            status = "skipped (no meter)"
+                        elif block == self.model_profile.temperature_block:
+                            status = "skipped (phase code)"
+                        elif self._block_retry_at.get(block, 0.0) > time.monotonic():
+                            status = "backoff"
+                        else:
+                            status = "cached"
+                        self._last_block_status[str(block)] = status
                         continue
                     try:
                         registers = await self._async_read_block(block, start, count)
                     except (UpdateFailed, HomeAssistantError, OSError) as err:
                         self._record_block_failure(block, err, previously_failed)
+                        if success_count:
+                            self._note_block_failure(block)
                         if success_count == 0:
+                            if isinstance(err, DeyeTimeoutError):
+                                await self._async_rotate_channel()
                             break  # nothing answers; do not wait for every block
                         await asyncio.sleep(REQUEST_GAP)
                         continue
@@ -525,11 +707,29 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     data.update(decode_block(block, registers))
                     if block == 8:
                         profile = self.model_profile
-                        data["mppt_phases"] = (
-                            f"{profile.mppt_count} MPPT / {profile.phases} Phase"
+                        # Describes the validated profile, not a register value.
+                        data["model_profile"] = (
+                            f"{profile.model} "
+                            f"({profile.mppt_count} MPPT / {profile.phases} phase)"
                         )
+                        if data.get("phase_code") != profile.temperature_phase_code:
+                            data.pop("dc_temperature", None)
+                            if not self._phase_warned:
+                                self._phase_warned = True
+                                _LOGGER.warning(
+                                    "Register 0x0012 low byte is %s, not %s "
+                                    "(single phase); radiator temperature is not "
+                                    "read for this profile",
+                                    data.get("phase_code"),
+                                    profile.temperature_phase_code,
+                                )
                     success_count += 1
+                    if not self._channel_locked:
+                        self._channel_locked = True
+                        self._save_state()
                     self._block_last_ok[block] = time.monotonic()
+                    self._block_failures.pop(block, None)
+                    self._block_retry_at.pop(block, None)
                     self._last_block_status[str(block)] = "success"
                     self._last_success = dt_util.utcnow()
                     data["last_successful_update"] = self._last_success
@@ -563,7 +763,7 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self._offline:
                 self._offline = False
                 _LOGGER.info("Deye inverter is responding again")
-            if data.get("inverter_state") == "Offline":
+            if data.get("inverter_state") == "offline":
                 data.pop("inverter_state")
             self._successful_blocks = success_count
             if not self._failed_blocks:
@@ -585,7 +785,7 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._offline:
             for key in ZERO_WHEN_OFFLINE:
                 data[key] = 0
-            data["inverter_state"] = "Offline"
+            data["inverter_state"] = "offline"
 
         data["rssi"] = self._get_rssi()
         self._update_poll_interval(data)
@@ -597,6 +797,22 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         target = max(self.poll_interval, IDLE_POLL_INTERVAL) if idle else self.poll_interval
         if self.update_interval != timedelta(seconds=target):
             self.update_interval = timedelta(seconds=target)
+
+    def _note_block_failure(self, block: int) -> None:
+        """Back off a block that fails although the link works."""
+        failures = self._block_failures.get(block, 0) + 1
+        self._block_failures[block] = failures
+        delay = backoff_delay(
+            failures, BLOCK_BACKOFF_AFTER, BLOCK_BACKOFF_BASE, BLOCK_BACKOFF_MAX
+        )
+        if delay:
+            self._block_retry_at[block] = time.monotonic() + delay
+            _LOGGER.debug(
+                "Deye block %s failed %s times in a row; retrying in %s s",
+                block,
+                failures,
+                int(delay),
+            )
 
     def _record_block_failure(
         self, block: int, err: Exception, previously_failed: dict[str, str]
@@ -614,16 +830,51 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         _LOGGER.log(level, "Deye block %s read failed: %s", block, text)
 
     def _get_rssi(self) -> int | None:
-        """Return the latest RSSI reported by Home Assistant Bluetooth."""
+        """Return RSSI from the latest advertisement, else the last known value.
+
+        A connected BLE peripheral stops advertising, so Home Assistant has no
+        fresh advertisement in always_connected mode; keep the last seen value.
+        """
         service_info = bluetooth.async_last_service_info(
             self.hass, self.address, connectable=True
         )
-        return service_info.rssi if service_info else None
+        if service_info is not None and service_info.rssi is not None:
+            self._remember_rssi(service_info.rssi)
+        return self._last_rssi
+
+    def _remember_rssi(self, rssi: int) -> None:
+        self._last_rssi = rssi
+        self._last_rssi_time = dt_util.utcnow()
+
+    @callback
+    def _async_advertisement_seen(
+        self,
+        service_info: bluetooth.BluetoothServiceInfoBleak,
+        _change: bluetooth.BluetoothChange,
+    ) -> None:
+        """Keep the newest advertised RSSI so it survives a long connection."""
+        if service_info.rssi is not None:
+            self._remember_rssi(service_info.rssi)
+
+    @callback
+    def async_setup_rssi_tracking(self) -> CALLBACK_TYPE:
+        """Track advertisements for this inverter; returns the unsubscribe."""
+        return bluetooth.async_register_callback(
+            self.hass,
+            self._async_advertisement_seen,
+            bluetooth.BluetoothCallbackMatcher(
+                address=self.address, connectable=True
+            ),
+            bluetooth.BluetoothScanningMode.ACTIVE,
+        )
 
     def diagnostics_data(self) -> dict[str, Any]:
         """Return connection and polling status for the diagnostics download."""
         return {
             "connected": self.connected,
+            "last_rssi_time": (
+                self._last_rssi_time.isoformat() if self._last_rssi_time else None
+            ),
             "connection_enabled": self._connection_enabled,
             "polling_enabled": self._polling_enabled,
             "inverter_online": self.inverter_online,
@@ -633,12 +884,16 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.update_interval.total_seconds() if self.update_interval else None
             ),
             "cloud_break_minutes": self.cloud_break,
+            "channel_write_uuid": self._channel_uuid,
+            "channel_locked": self._channel_locked,
+            "available_channels": list(self._available_channels),
             "connection_attempts": self._connection_attempts,
             "successful_blocks_last_cycle": self._successful_blocks,
             "failed_cycles_in_a_row": self._failed_cycles,
             "last_successful_update": self._last_success,
             "last_block_status": dict(self._last_block_status),
             "failed_blocks": dict(self._failed_blocks),
+            "block_failures": {str(k): v for k, v in self._block_failures.items()},
             "last_error": self._last_error,
         }
 
@@ -654,7 +909,19 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not serial or serial == self._registered_serial:
             return
         registry = dr.async_get(self.hass)
-        device = registry.async_get_device(identifiers={(DOMAIN, self.address)})
+        # Look only at devices belonging to this config entry: identifiers are
+        # no longer unique across entries (async_get_device is deprecated).
+        identifier = (DOMAIN, self.address)
+        device = next(
+            (
+                dev
+                for dev in dr.async_entries_for_config_entry(
+                    registry, self.entry.entry_id
+                )
+                if identifier in dev.identifiers
+            ),
+            None,
+        )
         if device is None:
             return
         if device.serial_number != serial:

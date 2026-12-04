@@ -11,11 +11,12 @@
       },
       "bluetooth_confirm": {
         "title": "Set up Deye BLE",
-        "description": "Add the Deye logger {name}? Close the Deye app first, because only one Bluetooth client can connect at a time."
+        "description": "Add the Deye logger {name}? The logger accepts only one Bluetooth connection at a time. If the Deye app is connected to it in Local mode (Bluetooth), disconnect or close the app first."
       }
     },
     "error": {
-      "cannot_connect": "Could not connect to the logger or find its Deye Bluetooth service. Close the Deye app and try again."
+      "cannot_connect": "Could not connect to the logger, or it does not offer the expected Deye Bluetooth service. The logger accepts only one Bluetooth connection at a time, so make sure the Deye app is not connected in Local mode (and that no other Bluetooth tool is), and that the logger is within range of a Bluetooth adapter or proxy. Then try again.",
+      "invalid_address": "Enter a Bluetooth address like AA:BB:CC:DD:EE:FF."
     },
     "abort": {
       "already_configured": "This Bluetooth device is already configured."
@@ -33,7 +34,7 @@
         },
         "data_description": {
           "connection_mode": "Connect on Demand connects for each poll and disconnects afterwards. Always Connected keeps the link open.",
-          "poll_interval": "Time between automatic polls, 10 to 300 seconds. While the inverter is asleep, in standby or off, polling slows to every 5 minutes.",
+          "poll_interval": "Time between automatic polls, 30 to 300 seconds. While the inverter is asleep, in standby or off, polling slows to every 5 minutes.",
           "cloud_break": "Always Connected mode only. Every this many minutes the Bluetooth link is released for 60 seconds so the logger can send its data to the Deye cloud. 0 turns this off. Not needed in Connect on Demand mode."
         }
       }
@@ -111,7 +112,17 @@
         "name": "Total Import Energy"
       },
       "inverter_state": {
-        "name": "Inverter State"
+        "name": "Inverter State",
+        "state": {
+          "standby": "Standby",
+          "self_check": "Self-check",
+          "normal": "Normal",
+          "alarm": "Alarm",
+          "failure": "Failure",
+          "turn_off": "Turn Off",
+          "unknown": "Unknown",
+          "offline": "Offline"
+        }
       },
       "fault_codes": {
         "name": "Fault Codes"
@@ -137,8 +148,8 @@
       "safety_type": {
         "name": "Safety Type"
       },
-      "mppt_phases": {
-        "name": "MPPT / Phase Configuration"
+      "model_profile": {
+        "name": "Model Profile"
       },
       "inverter_clock": {
         "name": "Inverter Clock"
@@ -187,6 +198,14 @@
     "binary_sensor": {
       "ble_connected": {
         "name": "BLE Connected"
+      }
+    }
+  },
+  "selector": {
+    "connection_mode": {
+      "options": {
+        "on_demand": "Connect on Demand",
+        "always_connected": "Always Connected"
       }
     }
   }

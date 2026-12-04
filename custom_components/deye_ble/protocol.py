@@ -1,10 +1,14 @@
 """Deye SUN-6K-G05P1 BLE AT/Modbus protocol helpers.
 
-Transport: service FEE7 / characteristic FED4. Request ``AT+INVDATA=8,<hex>\\n``,
-reply notification ``+ok=<modbus frame hex>0000``.
+Transport: service FEE7. Request ``AT+INVDATA=8,<hex>\\n`` written to FEC7 (or
+FED4), reply notification/indication ``+ok=<modbus frame hex>0000`` on FED6 (or
+FED4).
 """
 
 from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+from typing import Any
 
 METER_TYPES = {0: "Unconnected", 1: "Chint", 2: "Eastron"}
 
@@ -20,17 +24,30 @@ METER_KEYS = (
     "total_import_energy",
 )
 
+# Lower-case slugs; the display text lives in translations/en.json.
 INVERTER_STATES = (
-    "Standby",
-    "Self-check",
-    "Normal",
-    "Alarm",
-    "Failure",
-    "Turn Off",
+    "standby",
+    "self_check",
+    "normal",
+    "alarm",
+    "failure",
+    "turn_off",
 )
-# "Unknown" is an unrecognised state code; "Offline" is set by the coordinator
+# "unknown" is an unrecognised state code; "offline" is set by the coordinator
 # when the inverter does not answer.
-INVERTER_STATE_OPTIONS = (*INVERTER_STATES, "Unknown", "Offline")
+INVERTER_STATE_OPTIONS = (*INVERTER_STATES, "unknown", "offline")
+
+# Old versions stored the display text; map it to the slugs on restore.
+LEGACY_STATE_SLUGS = {
+    "Standby": "standby",
+    "Self-check": "self_check",
+    "Normal": "normal",
+    "Alarm": "alarm",
+    "Failure": "failure",
+    "Turn Off": "turn_off",
+    "Unknown": "unknown",
+    "Offline": "offline",
+}
 
 
 class DeyeProtocolError(ValueError):
@@ -43,6 +60,49 @@ class DeyeRejectedError(Exception):
     Unlike DeyeProtocolError this is not a stale or garbled frame, so the caller
     should fail the block immediately instead of waiting for another reply.
     """
+
+
+# Home Assistant limits a state to 255 characters.
+MAX_STATE_LENGTH = 255
+
+
+def join_codes(codes: Sequence[str], limit: int = MAX_STATE_LENGTH) -> str:
+    """Join fault/warning codes into a state string of at most ``limit`` chars.
+
+    If they do not all fit, the tail is replaced by ``... (+N more)``.
+    """
+    if not codes:
+        return "OK"
+    full = ", ".join(codes)
+    if len(full) <= limit:
+        return full
+    for shown in range(len(codes) - 1, 0, -1):
+        text = f"{', '.join(codes[:shown])} (+{len(codes) - shown} more)"
+        if len(text) <= limit:
+            return text
+    return f"(+{len(codes)} more)"
+
+
+def find_channels(
+    service: Any, candidates: Iterable[tuple[str, str]]
+) -> list[tuple[Any, Any]]:
+    """Return every usable (write, notify) characteristic pair of ``service``.
+
+    The write characteristic must be writable. The notify characteristic may
+    use notifications or indications (FED6 is indicate-only).
+    """
+    found: list[tuple[Any, Any]] = []
+    for write_uuid, notify_uuid in candidates:
+        write_char = service.get_characteristic(write_uuid)
+        notify_char = service.get_characteristic(notify_uuid)
+        if write_char is None or notify_char is None:
+            continue
+        if not {"write", "write-without-response"} & set(write_char.properties):
+            continue
+        if not {"notify", "indicate"} & set(notify_char.properties):
+            continue
+        found.append((write_char, notify_char))
+    return found
 
 
 def modbus_crc(data: bytes) -> int:
@@ -194,7 +254,7 @@ def decode_block(block: int, r: tuple[int, ...]) -> dict[str, object]:
         state = r[0]
         values.update(
             inverter_state=(
-                INVERTER_STATES[state] if state < len(INVERTER_STATES) else "Unknown"
+                INVERTER_STATES[state] if state < len(INVERTER_STATES) else "unknown"
             ),
             daily_generation=r[1] / 10,
             total_generation=u32(r, 4) / 10,
@@ -220,8 +280,10 @@ def decode_block(block: int, r: tuple[int, ...]) -> dict[str, object]:
             fault_register_2=r[3],
             fault_register_3=r[4],
             fault_register_4=r[5],
-            warning_codes=", ".join(warnings) if warnings else "OK",
-            fault_codes=", ".join(faults) if faults else "OK",
+            warning_codes=join_codes(warnings),
+            warning_code_list=tuple(warnings),
+            fault_codes=join_codes(faults),
+            fault_code_list=tuple(faults),
         )
 
     elif block == 6:
@@ -251,8 +313,13 @@ def decode_block(block: int, r: tuple[int, ...]) -> dict[str, object]:
         values.update(
             control_firmware=f"{r[0]:04X}-{r[1]:04X}",
             communication_firmware=f"{r[2]:04X}",
-            safety_type=f"{r[3]:03d}",
+            # The Deye app shows this register as 4 hex characters.
+            safety_type=f"{r[3]:04X}",
             rated_power=u32(r, 4) / 10,
+            # 0x0012: the app uses only the LOW byte (1 = single phase ->
+            # temperature at 0x005A, 3 = three phase -> 0x005B). The high byte
+            # is not a verified MPPT count and is deliberately not decoded.
+            phase_code=r[6] & 0xFF,
             inverter_clock=(
                 f"{2000 + (r[10] >> 8):04d}-{r[10] & 0xFF:02d}-"
                 f"{r[11] >> 8:02d} {r[11] & 0xFF:02d}:"

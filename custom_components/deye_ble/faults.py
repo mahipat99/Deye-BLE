@@ -1,8 +1,15 @@
 """Fault descriptions for fault bits F01-F64 (single-phase on-grid fault list).
 
-These come from Deye's published single-phase fault table and are NOT yet verified
-against this inverter. The bit order inside each register is also unconfirmed.
-Each entry is (description, advice); advice is empty when none is known.
+Bit order: confirmed from the Deye app's own decoding. Registers 0x0067-0x006A hold
+F01-F64 in order, and bit 0 (the least significant bit) of each register is its
+lowest code (0x0067 bit 0 = F01 ... 0x006A bit 15 = F64).
+
+Descriptions: F01-F64 are verified against the SUN-6K-G05P1-EU-CM2 manual's fault
+table. (The text of F01-F09 cannot be extracted from the PDF as text, so they were
+checked on the page itself.)
+
+Each entry is (description, advice). Advice is supplementary text that is not part
+of the manual table and is empty when none is known.
 """
 
 FAULTS: dict[str, tuple[str, str]] = {

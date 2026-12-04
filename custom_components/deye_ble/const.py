@@ -11,7 +11,7 @@ MODE_ON_DEMAND = "on_demand"
 MODE_ALWAYS_CONNECTED = "always_connected"
 
 DEFAULT_POLL_INTERVAL = 60
-MIN_POLL_INTERVAL = 10
+MIN_POLL_INTERVAL = 30
 MAX_POLL_INTERVAL = 300
 
 # Always Connected mode: every CLOUD_BREAK minutes (0 = never) the Bluetooth
@@ -29,6 +29,13 @@ RESPONSE_TIMEOUT = 5.0
 # are read on the first poll and then only this often (seconds).
 SLOW_BLOCK_INTERVAL = 600
 
+# A block that fails while other blocks of the same cycle succeed (for example a
+# register the firmware does not support) is retried less and less often. Poll
+# Now ignores the back-off.
+BLOCK_BACKOFF_AFTER = 3  # consecutive failures before backing off
+BLOCK_BACKOFF_BASE = 60  # seconds, doubling per further failure
+BLOCK_BACKOFF_MAX = 1800  # seconds
+
 # The inverter is treated as offline (asleep or out of range) after this many
 # poll cycles in a row without a single valid reply. If nothing has answered
 # since startup, the first failed cycle is enough.
@@ -36,7 +43,7 @@ OFFLINE_AFTER_FAILED_CYCLES = 3
 
 # While offline, in Standby or turned off, poll no more often than this (seconds).
 IDLE_POLL_INTERVAL = 300
-IDLE_STATES = ("Standby", "Turn Off")
+IDLE_STATES = ("standby", "turn_off")
 
 # Offline behaviour of the live values. Production values read as zero because
 # nothing is being produced. Grid and temperature readings cannot be known and
@@ -82,7 +89,8 @@ PERSISTED_KEYS = frozenset(
         "control_firmware",
         "communication_firmware",
         "safety_type",
-        "mppt_phases",
+        "model_profile",
+        "phase_code",
         "meter_code",
         "meter_type",
     }
@@ -90,9 +98,28 @@ PERSISTED_KEYS = frozenset(
 
 STORAGE_VERSION = 1
 
-# GATT service FEE7, characteristic FED4 (notify + write without response).
+# GATT service FEE7. Two request/reply channels are known, tried in this order:
+#   1. FEC7 (write) + FED6 (indicate): what the Deye app's 5406 local-mode reader
+#      uses (confirmed in the decompiled app).
+#   2. FED4 (write + notify): the stick's AT channel. Observed working on real
+#      hardware, so it stays as a fallback.
+# A channel that answers a read is remembered and used from then on.
 SERVICE_UUID = "0000fee7-0000-1000-8000-00805f9b34fb"
-CHARACTERISTIC_UUID = "0000fed4-0000-1000-8000-00805f9b34fb"
+CHANNEL_CANDIDATES = (
+    (
+        "0000fec7-0000-1000-8000-00805f9b34fb",
+        "0000fed6-0000-1000-8000-00805f9b34fb",
+    ),
+    (
+        "0000fed4-0000-1000-8000-00805f9b34fb",
+        "0000fed4-0000-1000-8000-00805f9b34fb",
+    ),
+)
+
+# After a timeout the stick may still send the reply late. Wait this long and
+# discard anything that arrives, so a late reply cannot be taken for the answer
+# to the next request (several blocks have the same register count).
+STALE_REPLY_SETTLE = 1.5
 
 MANUFACTURER = "Deye"
 DEVICE_NAME = "Deye SUN-6K-G05P1"

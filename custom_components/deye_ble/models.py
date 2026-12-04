@@ -19,6 +19,9 @@ class DeyeModelProfile:
     slow_blocks: frozenset[int] = frozenset()
     # Blocks only read while a meter is connected.
     meter_blocks: frozenset[int] = frozenset()
+    # The temperature block is only read when 0x0012 (low byte) equals this.
+    temperature_block: int = 6
+    temperature_phase_code: int = 1
 
 
 SUN_6K_G05P1_EU_CM2 = DeyeModelProfile(

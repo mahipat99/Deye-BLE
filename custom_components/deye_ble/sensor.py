@@ -141,13 +141,13 @@ SENSORS: tuple[SensorEntityDescription, ...] = (
     ),
     _text("fault_codes"),
     _text("warning_codes"),
-    _text("meter_type"),
-    _text("control_firmware"),
-    _text("communication_firmware"),
+    _text("meter_type", entity_registry_enabled_default=False),
+    _text("control_firmware", entity_registry_enabled_default=False),
+    _text("communication_firmware", entity_registry_enabled_default=False),
     _text("serial_number", entity_registry_enabled_default=False),
     _text("protocol_version", entity_registry_enabled_default=False),
     _text("safety_type", entity_registry_enabled_default=False),
-    _text("mppt_phases", entity_registry_enabled_default=False),
+    _text("model_profile", entity_registry_enabled_default=False),
     _text("inverter_clock", entity_registry_enabled_default=False),
     _sensor(
         "rated_power",
@@ -183,6 +183,9 @@ SENSORS: tuple[SensorEntityDescription, ...] = (
 class DeyeSensor(DeyeEntity, SensorEntity):
     """A Deye BLE sensor."""
 
+    # Large and rarely useful in history; the state itself is still recorded.
+    _unrecorded_attributes = frozenset({"details", "note"})
+
     def __init__(
         self,
         coordinator: DeyeBleCoordinator,
@@ -211,8 +214,18 @@ class DeyeSensor(DeyeEntity, SensorEntity):
         """List the active faults with their description and advice."""
         if self.entity_description.key != "fault_codes":
             return None
-        raw = (self.coordinator.data or {}).get("fault_codes", "OK")
-        codes = [] if raw in (None, "", "OK") else [c.strip() for c in str(raw).split(",")]
+        data = self.coordinator.data or {}
+        # The state text is capped at 255 characters; the full list is kept here.
+        listed = data.get("fault_code_list")
+        if listed is not None:
+            codes = list(listed)
+        else:
+            raw = data.get("fault_codes", "OK")
+            codes = (
+                []
+                if raw in (None, "", "OK")
+                else [c.strip() for c in str(raw).split(",") if c.strip() in FAULTS]
+            )
         details: dict[str, dict[str, str]] = {}
         for code in codes:
             if code in FAULTS:
@@ -223,7 +236,7 @@ class DeyeSensor(DeyeEntity, SensorEntity):
         return {
             "active_faults": codes,
             "details": details,
-            "note": "Fault descriptions are unverified for this inverter model.",
+            "note": "Descriptions are from the inverter manual (F01-F64).",
         }
 
 
