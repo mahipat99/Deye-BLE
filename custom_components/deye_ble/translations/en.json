@@ -4,7 +4,7 @@
     "step": {
       "user": {
         "title": "Connect to Deye inverter",
-        "description": "Choose the logger stick (it appears as AP_ followed by its serial number). If it is not listed, make sure it is within range of a Bluetooth adapter or proxy.",
+        "description": "Choose the logger (it appears as AP_ followed by its serial number, or as a name starting with D). If it is not listed, make sure it is within range of a Bluetooth adapter or proxy.",
         "data": {
           "address": "Bluetooth device"
         }
@@ -26,7 +26,7 @@
     "step": {
       "init": {
         "title": "Deye BLE settings",
-        "description": "Choose how the integration uses the Bluetooth link to the logger stick.",
+        "description": "Choose how the integration uses the Bluetooth link to the logger.",
         "data": {
           "connection_mode": "Connection mode",
           "poll_interval": "Polling interval (seconds)",

@@ -27,7 +27,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: DeyeConfigEntry) -> bool
     entry.async_on_unload(coordinator.async_setup_rssi_tracking())
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    coordinator.async_sync_device_serial()
+    coordinator.async_sync_device_info()
     coordinator.async_setup_cloud_break_timer()
     coordinator.async_setup_link_watchdog()
 

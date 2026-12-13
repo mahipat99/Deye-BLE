@@ -46,13 +46,13 @@ from .const import (
     PERSISTED_KEYS,
     REQUEST_GAP,
     RESPONSE_TIMEOUT,
-    SERVICE_UUID,
+    SERVICE_CHANNELS,
     SLOW_BLOCK_INTERVAL,
     STALE_REPLY_SETTLE,
     STORAGE_VERSION,
     ZERO_WHEN_OFFLINE,
 )
-from .models import DEFAULT_MODEL_PROFILE
+from .models import DEFAULT_MODEL_PROFILE, detect_model
 from .protocol import (
     LEGACY_STATE_SLUGS,
     METER_KEYS,
@@ -60,7 +60,7 @@ from .protocol import (
     DeyeRejectedError,
     build_at_command,
     decode_block,
-    find_channels,
+    find_service_channels,
     parse_notification,
     reply_ready,
 )
@@ -155,6 +155,7 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._link_failures = 0
         self._link_retry_at = 0.0
         self._registered_serial: str | None = None
+        self._registered_model: str | None = None
 
         super().__init__(
             hass,
@@ -486,15 +487,11 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 timeout=20,
                 ble_device_callback=_latest_device,
             )
-            service = self.client.services.get_service(SERVICE_UUID)
-            if service is None:
-                raise HomeAssistantError(
-                    f"Deye GATT service {SERVICE_UUID} was not found"
-                )
-            channels = find_channels(service, CHANNEL_CANDIDATES)
+            channels = find_service_channels(self.client.services, SERVICE_CHANNELS)
             if not channels:
                 raise HomeAssistantError(
-                    "No usable Deye write/notify characteristic pair was found"
+                    "No Deye GATT service with a usable write/notify "
+                    "characteristic pair was found"
                 )
             self._available_channels = [w.uuid.lower() for w, _ in channels]
             # Use the remembered channel if present, else the first (app) one.
@@ -735,6 +732,8 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     data["last_successful_update"] = self._last_success
                     if block == 7:
                         self._sync_device_serial(data.get("serial_number"))
+                    elif block == 8:
+                        self._sync_device_model(data)
                     elif block == 9 and data.get("meter_code") == 0:
                         # No meter: drop old values instead of showing stale ones.
                         for key in METER_KEYS:
@@ -897,22 +896,21 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "last_error": self._last_error,
         }
 
-    def async_sync_device_serial(self) -> None:
-        """Put the inverter serial on the device once it is known.
+    def async_sync_device_info(self) -> None:
+        """Put the inverter serial and detected model on the device.
 
-        The serial is read after the entities exist, so it cannot be part of the
-        static DeviceInfo. Called after each serial read and once from setup.
+        Both are read after the entities exist, so they cannot be part of the
+        static DeviceInfo. Called after each read and once from setup.
         """
         self._sync_device_serial((self.data or {}).get("serial_number"))
+        self._sync_device_model(self.data or {})
 
-    def _sync_device_serial(self, serial: str | None) -> None:
-        if not serial or serial == self._registered_serial:
-            return
+    def _own_device(self) -> dr.DeviceEntry | None:
         registry = dr.async_get(self.hass)
         # Look only at devices belonging to this config entry: identifiers are
         # no longer unique across entries (async_get_device is deprecated).
         identifier = (DOMAIN, self.address)
-        device = next(
+        return next(
             (
                 dev
                 for dev in dr.async_entries_for_config_entry(
@@ -922,8 +920,29 @@ class DeyeBleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ),
             None,
         )
+
+    def _sync_device_serial(self, serial: str | None) -> None:
+        if not serial or serial == self._registered_serial:
+            return
+        device = self._own_device()
         if device is None:
             return
         if device.serial_number != serial:
-            registry.async_update_device(device.id, serial_number=serial)
+            dr.async_get(self.hass).async_update_device(device.id, serial_number=serial)
         self._registered_serial = serial
+
+    def _sync_device_model(self, data: dict[str, Any]) -> None:
+        """Show 5K/6K on the device once rated power and phase are known."""
+        if data.get("rated_power") is None:
+            return
+        model = detect_model(
+            self.model_profile, data.get("rated_power"), data.get("phase_code")
+        )
+        if model == self._registered_model:
+            return
+        device = self._own_device()
+        if device is None:
+            return
+        if device.model != model:
+            dr.async_get(self.hass).async_update_device(device.id, model=model)
+        self._registered_model = model

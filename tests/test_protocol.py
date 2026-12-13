@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "custom_components" / "deye_ble"))
+import const  # noqa: E402
 from faults import FAULTS  # noqa: E402
 from protocol import (  # noqa: E402
     INVERTER_STATE_OPTIONS,
@@ -19,6 +20,7 @@ from protocol import (  # noqa: E402
     expected_reply_length,
     LEGACY_STATE_SLUGS,
     find_channels,
+    find_service_channels,
     join_codes,
     modbus_crc,
     parse_notification,
@@ -53,6 +55,16 @@ class ProtocolTests(unittest.TestCase):
 
     def test_trailing_padding_is_ignored(self):
         self.assertEqual(parse_notification(make_reply((0x1234, 0x5678)), 2), (0x1234, 0x5678))
+
+    def test_reply_without_padding(self):
+        # Live capture, logger named D<serial> (service 0922): no 0000 after the CRC.
+        reply = b"+ok=01030C0002001B00000000132500003377"
+        self.assertTrue(reply_ready(reply, 6))
+        registers = parse_notification(reply, 6)
+        values = decode_block(4, registers)
+        self.assertEqual(values["inverter_state"], "normal")
+        self.assertEqual(values["daily_generation"], 2.7)
+        self.assertEqual(values["total_generation"], 490.1)
 
     def test_wrong_register_count_is_rejected(self):
         with self.assertRaises(DeyeProtocolError):
@@ -174,6 +186,51 @@ class ChannelTests(unittest.TestCase):
         svc = _Service([_Char("fec7", ["read"]), _Char("fed6", ["indicate"]),
                         _Char("fed4", ["write"])])
         self.assertEqual(find_channels(svc, CANDIDATES), [])
+
+
+class _Services:
+    def __init__(self, services):
+        self._s = services
+
+    def get_service(self, uuid):
+        return self._s.get(uuid)
+
+
+def _uuid(short):
+    return f"0000{short}-0000-1000-8000-00805f9b34fb"
+
+
+class ServiceChannelTests(unittest.TestCase):
+    def test_fee7_logger(self):
+        services = _Services({_uuid("fee7"): _Service([
+            _Char(_uuid("fec7"), ["write-without-response"]),
+            _Char(_uuid("fed6"), ["indicate"]),
+        ])})
+        found = find_service_channels(services, const.SERVICE_CHANNELS)
+        self.assertEqual([(w.uuid, n.uuid) for w, n in found],
+                         [(_uuid("fec7"), _uuid("fed6"))])
+
+    def test_0922_logger(self):
+        # GATT table seen on a logger named D<serial> (SUN-5K-G05P1-EU-CM2).
+        services = _Services({_uuid("0922"): _Service([
+            _Char(_uuid("fed6"), ["notify"]),
+            _Char(_uuid("fed5"), ["write-without-response"]),
+            _Char(_uuid("fff4"), ["notify"]),
+            _Char(_uuid("fff3"), ["write-without-response"]),
+            _Char(_uuid("fed8"), ["notify"]),
+            _Char(_uuid("fec7"), ["write"]),
+        ])})
+        found = find_service_channels(services, const.SERVICE_CHANNELS)
+        self.assertEqual([(w.uuid, n.uuid) for w, n in found],
+                         [(_uuid("fec7"), _uuid("fed8"))])
+
+    def test_unknown_service(self):
+        services = _Services({_uuid("180f"): _Service([])})
+        self.assertEqual(find_service_channels(services, const.SERVICE_CHANNELS), [])
+
+    def test_saved_channel_ids_cover_every_service(self):
+        writes = {w for w, _ in const.CHANNEL_CANDIDATES}
+        self.assertEqual(writes, {_uuid("fec7"), _uuid("fed4")})
 
 
 class PhaseCodeTests(unittest.TestCase):

@@ -6,7 +6,29 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "custom_components" / "deye_ble"))
 import const  # noqa: E402
-from util import backoff_delay, normalize_address  # noqa: E402
+from util import backoff_delay, is_logger_name, normalize_address  # noqa: E402
+from models import DEFAULT_MODEL_PROFILE, detect_model  # noqa: E402
+
+
+class DetectModelTests(unittest.TestCase):
+    def test_confirmed_single_phase_models(self):
+        self.assertEqual(detect_model(DEFAULT_MODEL_PROFILE, 5000.0, 1), "SUN-5K-G05P1-EU-CM2")
+        self.assertEqual(detect_model(DEFAULT_MODEL_PROFILE, 6000.0, 1), "SUN-6K-G05P1-EU-CM2")
+
+    def test_falls_back_to_profile_label(self):
+        shared = DEFAULT_MODEL_PROFILE.model
+        for rated, phase in ((5000.0, 3), (3600.0, 1), (None, 1), (6000.0, None)):
+            self.assertEqual(detect_model(DEFAULT_MODEL_PROFILE, rated, phase), shared)
+
+
+class LoggerNameTests(unittest.TestCase):
+    def test_logger_names(self):
+        for name in ("AP_1555192191", "D264239B87"):
+            self.assertTrue(is_logger_name(name), name)
+
+    def test_other_names(self):
+        for name in ("", "DESKTOP-PC", "D12", "Pixel 8", "AP-1234"):
+            self.assertFalse(is_logger_name(name), name)
 
 
 class NormalizeAddressTests(unittest.TestCase):

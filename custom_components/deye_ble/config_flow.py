@@ -22,7 +22,6 @@ from homeassistant.helpers.selector import (
 )
 
 from .const import (
-    CHANNEL_CANDIDATES,
     CONF_CLOUD_BREAK,
     CONF_CONNECTION_MODE,
     CONF_DEVICE_NAME,
@@ -38,10 +37,10 @@ from .const import (
     MIN_POLL_INTERVAL,
     MODE_ALWAYS_CONNECTED,
     MODE_ON_DEMAND,
-    SERVICE_UUID,
+    SERVICE_CHANNELS,
 )
-from .protocol import find_channels
-from .util import normalize_address
+from .protocol import find_service_channels
+from .util import is_logger_name, normalize_address
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -69,11 +68,8 @@ async def _async_validate_device(hass: HomeAssistant, address: str, name: str) -
         ble_device_callback=_latest_device,
     )
     try:
-        service = client.services.get_service(SERVICE_UUID)
-        if service is None:
-            raise OSError("Deye GATT service not found")
-        if not find_channels(service, CHANNEL_CANDIDATES):
-            raise OSError("No usable Deye write/notify characteristic pair found")
+        if not find_service_channels(client.services, SERVICE_CHANNELS):
+            raise OSError("No Deye GATT service with a usable channel found")
     finally:
         await client.disconnect()
 
@@ -90,7 +86,7 @@ class DeyeBleConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_bluetooth(
         self, discovery_info: BluetoothServiceInfoBleak
     ) -> ConfigFlowResult:
-        """Handle a logger stick found by Home Assistant Bluetooth discovery."""
+        """Handle a logger found by Home Assistant Bluetooth discovery."""
         self._address = discovery_info.address.upper()
         await self.async_set_unique_id(self._address)
         self._abort_if_unique_id_configured()
@@ -164,14 +160,14 @@ class DeyeBleConfigFlow(ConfigFlow, domain=DOMAIN):
                 else:
                     return self._create_entry()
 
-        # Logger sticks advertise as AP_<serial>; list them first.
+        # Loggers advertise as AP_<serial> or D<serial>; list them first.
         def sort_key(info: BluetoothServiceInfoBleak) -> bool:
-            return not (info.name or info.device.name or "").startswith("AP_")
+            return not is_logger_name(info.name or info.device.name or "")
 
         discovered: dict[str, str] = {}
         for info in sorted(infos.values(), key=sort_key):
             name = info.name or info.device.name or "Unknown BLE device"
-            prefix = "★ " if name.startswith("AP_") else ""
+            prefix = "★ " if is_logger_name(name) else ""
             discovered[info.address.upper()] = (
                 f"{prefix}{name} · {info.address} · {info.rssi} dBm"
             )

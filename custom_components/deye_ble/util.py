@@ -5,6 +5,13 @@ from __future__ import annotations
 import re
 
 _MAC_RE = re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
+# Loggers named AP_<serial>, or D followed by 9 serial characters.
+_LOGGER_NAME_RE = re.compile(r"^(AP_.+|D[0-9A-Z]{9})$")
+
+
+def is_logger_name(name: str) -> bool:
+    """Return True if ``name`` looks like a Deye logger's Bluetooth name."""
+    return bool(_LOGGER_NAME_RE.match(name.strip()))
 
 
 def normalize_address(value: str) -> str | None:

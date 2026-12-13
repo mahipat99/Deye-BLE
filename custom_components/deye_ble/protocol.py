@@ -1,8 +1,8 @@
 """Deye SUN-6K-G05P1 BLE AT/Modbus protocol helpers.
 
-Transport: service FEE7. Request ``AT+INVDATA=8,<hex>\\n`` written to FEC7 (or
-FED4), reply notification/indication ``+ok=<modbus frame hex>0000`` on FED6 (or
-FED4).
+Transport: service FEE7 or 0922. Request ``AT+INVDATA=8,<hex>\\n`` written to
+FEC7 (or FED4), reply notification/indication ``+ok=<modbus frame hex>[0000]`` on
+FED6 (or FED4) for FEE7, or on FED8 for 0922. The ``0000`` pad is optional.
 """
 
 from __future__ import annotations
@@ -103,6 +103,24 @@ def find_channels(
             continue
         found.append((write_char, notify_char))
     return found
+
+
+def find_service_channels(
+    services: Any, service_channels: Iterable[tuple[str, Iterable[tuple[str, str]]]]
+) -> list[tuple[Any, Any]]:
+    """Return the usable channels of the first known Deye service present.
+
+    ``services`` is a Bleak service collection (anything with ``get_service``).
+    Returns an empty list if no known service has a usable channel.
+    """
+    for service_uuid, candidates in service_channels:
+        service = services.get_service(service_uuid)
+        if service is None:
+            continue
+        channels = find_channels(service, candidates)
+        if channels:
+            return channels
+    return []
 
 
 def modbus_crc(data: bytes) -> int:

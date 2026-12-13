@@ -2,9 +2,9 @@
 
 <img src="https://raw.githubusercontent.com/mahipat99/Deye-BLE/main/custom_components/deye_ble/brand/icon.png" alt="Deye BLE logo" width="96">
 
-A read-only Home Assistant integration for **Deye solar inverters**. It talks locally to the inverter's Wi-Fi/BLE logger stick over Bluetooth Low Energy. No cloud account is needed, only a Bluetooth adapter or an ESPHome Bluetooth proxy within range of the stick.
+A read-only Home Assistant integration for **Deye solar inverters**. It talks locally to the inverter's Wi-Fi/BLE logger over Bluetooth Low Energy. No cloud account is needed, only a Bluetooth adapter or an ESPHome Bluetooth proxy within range of the logger.
 
-> Unofficial project, not affiliated with Deye. It has been tested only on the inverter listed under [Supported hardware](#supported-hardware).
+> Unofficial project, not affiliated with Deye. It has been tested only on the inverters listed under [Supported hardware](#supported-hardware).
 
 ## Features
 
@@ -21,8 +21,8 @@ A read-only Home Assistant integration for **Deye solar inverters**. It talks lo
 ## Requirements
 
 - Home Assistant 2025.8.0 or newer with the **Bluetooth** integration working. A local adapter or an ESPHome Bluetooth proxy works; it must be *connectable*.
-- The logger stick must be in range. Its Bluetooth name is `AP_` followed by the logger serial number.
-- No pairing, password or encryption is needed on the tested stick.
+- The logger must be in range. Its Bluetooth name is `AP_` followed by the logger serial number, or a 10-character name starting with `D` (for example `D264XXXXXX`).
+- No pairing, password or encryption is needed on the tested loggers.
 
 ## Installation
 
@@ -43,9 +43,9 @@ Use the button above to open this repository in HACS, or add it manually:
 
 Copy `custom_components/deye_ble` into `config/custom_components/`, restart Home Assistant and add the integration as above.
 
-When you add the integration it connects once to confirm that the Deye Bluetooth service (`FEE7`) and a usable write/notify characteristic pair (`FEC7`/`FED6`, or `FED4`) are present.
+When you add the integration it connects once to confirm that a Deye Bluetooth service and a usable write/notify characteristic pair are present: `FEE7` with `FEC7`/`FED6` or `FED4`, or `0922` with `FEC7`/`FED8` (loggers named `D<serial>`).
 
-**The stick accepts only one Bluetooth connection at a time.** The Deye app's **Local Connect** also works over Bluetooth, so while the app is connected in Local Connect the integration cannot connect, and while the integration is connected the app cannot use Local Connect. Disconnect or close the app (and any Bluetooth tool such as nRF Connect) before adding or using the integration. The app's normal **cloud mode** does not use this Bluetooth link, so it is not affected.
+**The logger accepts only one Bluetooth connection at a time.** The Deye app's **Local Connect** also works over Bluetooth, so while the app is connected in Local Connect the integration cannot connect, and while the integration is connected the app cannot use Local Connect. Disconnect or close the app (and any Bluetooth tool such as nRF Connect) before adding or using the integration. The app's normal **cloud mode** does not use this Bluetooth link, so it is not affected.
 
 ## Controls
 
@@ -72,7 +72,7 @@ In Connect on Demand mode the link is already free between polls, so the cloud u
 
 ## When the inverter is asleep
 
-The inverter and its stick power down at night. After three poll cycles in a row with no answer (the first one, if nothing has answered since Home Assistant started) the integration treats the inverter as offline:
+The inverter and its logger power down at night. After three poll cycles in a row with no answer (the first one, if nothing has answered since Home Assistant started) the integration treats the inverter as offline:
 
 | Values | While offline |
 |---|---|
@@ -131,31 +131,39 @@ logger:
 
 Observed on real hardware. See `protocol.py`.
 
-- GATT service `0xFEE7`. Two request/reply channels are supported and tried in this order:
+- GATT service `0xFEE7` (loggers named `AP_<serial>`). Two request/reply channels are supported and tried in this order:
   1. Write `0xFEC7`, replies as indications on `0xFED6`. This is what the Deye app's local reader uses.
-  2. `0xFED4` for both writing and notifications. This is the stick's AT channel. It was the first channel seen working on real hardware and is kept as a fallback.
+  2. `0xFED4` for both writing and notifications. This is the logger's AT channel. It was the first channel seen working on real hardware and is kept as a fallback.
+- GATT service `0x0922` (loggers named `D<serial>`, advertised together with manufacturer ID `0x0922`, which is how Home Assistant discovers them): write `0xFEC7`, replies as notifications on `0xFED8`. Same commands and replies as above. The other characteristics on this service (`FED6`, `FED5`, `FFF4`, `FFF3`) are not used.
+- The logger answers one command per write; extra commands in the same write are ignored.
 - The channel that answers is remembered. If a connection gets no answer at all before any channel has worked, the next available channel is tried on the following poll.
 - After a timeout the integration waits 1.5 s and discards anything that arrives. Replies do not include a register address and several blocks have the same register count, so a late reply must never be taken for the next answer.
 - Request: `AT+INVDATA=<len>,<Modbus RTU frame as uppercase hex>\n`, slave `01`, function `03`, CRC16 low byte first. `<len>` is `8` for reads.
-- Reply: notification `+ok=<Modbus response hex>0000`. The trailing `0000` is padding. Errors start with `+err`.
+- Reply: notification `+ok=<Modbus response hex>0000`. The trailing `0000` is padding and is optional: loggers named `D<serial>` end the reply at the CRC. Replies are sliced by the Modbus byte count and the CRC is checked. Errors start with `+err`.
+- The family code can be read with `AT+DTYPE\n`. Supported inverters answer `+ok=21510,21510` (`0x5406`).
 - Registers are big-endian 16-bit words. 32-bit values store the **low word first**.
 - Example: reading registers 3 to 7 sends `AT+INVDATA=8,01030003000575C9`.
 
 ## Supported hardware
 
-| Inverter model | Phase | MPPT | Status |
-|---|---:|---:|---|
-| SUN-6K-G05P1-EU-CM2 | Single-phase | 2 | Tested |
+| Inverter model | Phase | MPPT | Logger | Status |
+|---|---:|---:|---|---|
+| SUN-6K-G05P1-EU-CM2 | Single-phase | 2 | `AP_<serial>`, service `FEE7` | Tested |
+| SUN-5K-G05P1-EU-CM2 | Single-phase | 2 | `D<serial>`, service `0922` | Tested |
+
+Both report family `5406` and use the same commands, registers and scaling.
+
+Thanks to Ashok for testing the SUN-5K-G05P1-EU-CM2 and sharing the captures that made this support possible.
 
 Other models need their own confirmed register map and live test data. Reports and diagnostics from other Deye models are welcome at the [issue tracker](https://github.com/mahipat99/Deye-BLE/issues). See [CONTRIBUTING.md](CONTRIBUTING.md) for how to capture the BLE data that is needed.
 
 ## Limitations
 
 - Read-only. The integration never sends write or provisioning commands (Wi-Fi setup, data mode, register writes).
-- Only the model listed above is supported.
-- The stick allows one Bluetooth connection at a time, so the Deye app in Local Connect and this integration cannot be connected at the same time. Cloud mode in the app is unaffected.
+- Only the models listed above are supported.
+- The logger allows one Bluetooth connection at a time, so the Deye app in Local Connect and this integration cannot be connected at the same time. Cloud mode in the app is unaffected.
 - Meter values only exist with a Chint or Eastron meter connected.
-- **BLE RSSI is only live in Connect on Demand mode.** RSSI comes from Bluetooth advertisements, and the stick stops advertising while a link is open. In **Always Connected** mode the RSSI sensor therefore shows the last value seen before the connection was made (or the last advertisement received), not a live reading, and it will not follow later changes in signal quality. The diagnostics field `last_rssi_time` shows when it was last updated. For a live signal reading, use Connect on Demand mode.
+- **BLE RSSI is only live in Connect on Demand mode.** RSSI comes from Bluetooth advertisements, and the logger stops advertising while a link is open. In **Always Connected** mode the RSSI sensor therefore shows the last value seen before the connection was made (or the last advertisement received), not a live reading, and it will not follow later changes in signal quality. The diagnostics field `last_rssi_time` shows when it was last updated. For a live signal reading, use Connect on Demand mode.
 
 ## License
 

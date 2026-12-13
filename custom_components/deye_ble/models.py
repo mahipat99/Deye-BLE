@@ -24,8 +24,10 @@ class DeyeModelProfile:
     temperature_phase_code: int = 1
 
 
-SUN_6K_G05P1_EU_CM2 = DeyeModelProfile(
-    model="SUN-6K-G05P1-EU-CM2",
+SUN_5K_6K_G05P1_EU_CM2 = DeyeModelProfile(
+    # Family 5406. The 5K and 6K share commands, registers and scaling; only
+    # rated power (0x0010) differs.
+    model="SUN-5K/6K-G05P1-EU-CM2",
     phases=1,
     mppt_count=2,
     read_blocks=(
@@ -43,4 +45,24 @@ SUN_6K_G05P1_EU_CM2 = DeyeModelProfile(
     meter_blocks=frozenset({3}),
 )
 
-DEFAULT_MODEL_PROFILE = SUN_6K_G05P1_EU_CM2
+DEFAULT_MODEL_PROFILE = SUN_5K_6K_G05P1_EU_CM2
+
+# Confirmed single-phase models of this profile, by rated power in W (0x0010).
+# Only sets the device's Model field.
+SINGLE_PHASE_MODELS_BY_RATED_POWER = {
+    5000: "SUN-5K-G05P1-EU-CM2",
+    6000: "SUN-6K-G05P1-EU-CM2",
+}
+
+
+def detect_model(
+    profile: DeyeModelProfile, rated_power: float | None, phase_code: int | None
+) -> str:
+    """Return the model for the device page, or the profile's shared label.
+
+    A specific model is only used when the inverter reports single phase
+    (0x0012 low byte 1) and a listed rated power.
+    """
+    if phase_code == 1 and rated_power in SINGLE_PHASE_MODELS_BY_RATED_POWER:
+        return SINGLE_PHASE_MODELS_BY_RATED_POWER[rated_power]
+    return profile.model

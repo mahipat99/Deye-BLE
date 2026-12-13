@@ -98,22 +98,43 @@ PERSISTED_KEYS = frozenset(
 
 STORAGE_VERSION = 1
 
-# GATT service FEE7. Two request/reply channels are known, tried in this order:
-#   1. FEC7 (write) + FED6 (indicate): what the Deye app's 5406 local-mode reader
-#      uses (confirmed in the decompiled app).
-#   2. FED4 (write + notify): the stick's AT channel. Observed working on real
-#      hardware, so it stays as a fallback.
+# Known GATT layouts. A logger exposes one of these services; its request/reply
+# channels are tried in the order listed.
+#   Service FEE7 (loggers named AP_<serial>):
+#     1. FEC7 (write) + FED6 (indicate): what the Deye app's 5406 local-mode
+#        reader uses (confirmed in the decompiled app).
+#     2. FED4 (write + notify): the logger's AT channel. Observed working on real
+#        hardware, so it stays as a fallback.
+#   Service 0922 (loggers named D<serial>):
+#     FEC7 (write) + FED8 (notify). Row 3 of the app's UUID table; confirmed on
+#     a SUN-5K-G05P1-EU-CM2. Same AT+INVDATA protocol, replies have no 0000 pad.
 # A channel that answers a read is remembered and used from then on.
-SERVICE_UUID = "0000fee7-0000-1000-8000-00805f9b34fb"
-CHANNEL_CANDIDATES = (
+SERVICE_CHANNELS = (
     (
-        "0000fec7-0000-1000-8000-00805f9b34fb",
-        "0000fed6-0000-1000-8000-00805f9b34fb",
+        "0000fee7-0000-1000-8000-00805f9b34fb",
+        (
+            (
+                "0000fec7-0000-1000-8000-00805f9b34fb",
+                "0000fed6-0000-1000-8000-00805f9b34fb",
+            ),
+            (
+                "0000fed4-0000-1000-8000-00805f9b34fb",
+                "0000fed4-0000-1000-8000-00805f9b34fb",
+            ),
+        ),
     ),
     (
-        "0000fed4-0000-1000-8000-00805f9b34fb",
-        "0000fed4-0000-1000-8000-00805f9b34fb",
+        "00000922-0000-1000-8000-00805f9b34fb",
+        (
+            (
+                "0000fec7-0000-1000-8000-00805f9b34fb",
+                "0000fed8-0000-1000-8000-00805f9b34fb",
+            ),
+        ),
     ),
+)
+CHANNEL_CANDIDATES = tuple(
+    pair for _service, pairs in SERVICE_CHANNELS for pair in pairs
 )
 
 # After a timeout the stick may still send the reply late. Wait this long and
@@ -122,5 +143,5 @@ CHANNEL_CANDIDATES = (
 STALE_REPLY_SETTLE = 1.5
 
 MANUFACTURER = "Deye"
-DEVICE_NAME = "Deye SUN-6K-G05P1"
+DEVICE_NAME = "Deye Inverter"
 DEFAULT_LOGGER_NAME = "Deye inverter"
